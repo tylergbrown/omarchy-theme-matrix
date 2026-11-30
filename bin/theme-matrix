@@ -512,7 +512,7 @@ def cmd_readme(a):
     rel = os.path.relpath(out, readme.parent)
     shots = data["shots"]; worst = min((s["ratio"] or 0) for s in shots) if shots else 0
     fails = sum(s["grade"] == "fail" for s in shots)
-    block = [GRID_MARK[0], f"### Looks right in every theme", ""]
+    block = [GRID_MARK[0], f"### Every Omarchy theme", ""]
     for p in meta["positions"]:
         if (out / f"grid-{p}.png").exists(): block.append(f"![{meta['name']} on the {p} bar under every Omarchy theme]({rel}/grid-{p}.png)")
     block += ["", f"Tested with Theme Matrix on Omarchy {meta['omarchy']}: {len({s['slug'] for s in shots})} themes, "
