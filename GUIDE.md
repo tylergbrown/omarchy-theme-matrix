@@ -82,7 +82,8 @@ summary.
 - **CI gate:** the bundled GitHub Action runs this against Omarchy's latest themes on
   every push.
 - **Choosing a color:** about to show secondary text in `Color.muted`? Lint first. Muted
-  fails in 21 of 22 themes; `Color.accent` or `Color.bar.text` pass everywhere.
+  fails in 19 of the 22 built-in themes. `Color.bar.text` passes in all of them, and
+  `Color.accent` only warns in three.
 - **Hardcoded color audit:** finds `"#777777"`-style colors that ignore the theme.
 - **Community themes:** `--themes-dir ~/themes-i-like` adds them to the check.
 
