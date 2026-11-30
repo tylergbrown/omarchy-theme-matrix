@@ -358,10 +358,11 @@ def do_restore(quiet=False):
 
 def cmd_restore(a): do_restore()
 
-def run_cmd(cmd, what):
+def run_cmd(cmd, what, fatal=False):
     if not cmd: return
     r = subprocess.run(["bash", "-lc", cmd], capture_output=True, text=True, timeout=300)
     print(f"  {what}: exit {r.returncode}" + (f"  {r.stderr.strip()[-200:]}" if r.returncode else ""))
+    if fatal and r.returncode: die(f"{what} failed, stopping (your desktop is being restored)")
 
 def cmd_run(a):
     pdir = Path(a.plugin).resolve(); man = plugin_manifest(pdir); pid = man["id"]
@@ -395,7 +396,7 @@ def cmd_run(a):
     t_start = time.time()
     try:
         sh("hyprctl", "dispatch", "movecursor", "9999", "9999")   # no hover highlight in shots
-        run_cmd(a.setup, "setup")
+        run_cmd(a.setup, "setup", fatal=True)
         # 1. find the widget: bar without it vs with it, at the start of the right section
         sh("bash", "-lc", f"omarchy plugin disable {shlex.quote(pid)}")
         ipc_reload()
