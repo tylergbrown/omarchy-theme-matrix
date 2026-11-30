@@ -468,10 +468,10 @@ def build_outputs(out, scale=2):
         vertical = pos in ("left", "right")
         tmp = out / ".scaled"; tmp.mkdir(exist_ok=True)
         args = ["magick", "montage", "-font", FONT, "-pointsize", "11", "-background", "#16161e", "-fill", "#d0d0d0",
-                "-geometry", "+10+8", "-tile", f"{11 if vertical else 3}x"]
+                "-geometry", "+34+8" if vertical else "+10+8", "-tile", f"{8 if vertical else 3}x"]
         for s in rows:
             mark = {"ok": "", "warn": "  ! low", "fail": "  X FAIL"}[s["grade"]]
-            label = f"{s['theme']}\n{s['mode']} {s['ratio']}:1{mark}" if vertical else f"{s['theme']} ({s['mode']})  {s['ratio']}:1{mark}"
+            label = f"{s['theme']}\n{s['ratio']}:1{mark}" if vertical else f"{s['theme']} ({s['mode']})  {s['ratio']}:1{mark}"
             dst = tmp / Path(s["file"]).name
             subprocess.run(["magick", str(out / s["file"]), "-filter", "point", "-resize", f"{scale*100}%",
                             "-bordercolor", "#3b3b4f", "-border", "1", str(dst)], check=True)
