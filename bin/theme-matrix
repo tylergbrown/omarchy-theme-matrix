@@ -1,0 +1,545 @@
+#!/usr/bin/env python3
+"""theme-matrix: see an Omarchy plugin under every theme before you publish it.
+
+Usage
+  theme-matrix themes [--json]                 installed themes, light/dark, base contrast
+  theme-matrix lint PLUGIN_DIR [options]       palette contrast check, no screen needed (CI-safe)
+  theme-matrix run PLUGIN_DIR [options]        screenshot the widget under every theme and bar position
+  theme-matrix grid OUT_DIR                    rebuild grids + report from an earlier run
+  theme-matrix readme OUT_DIR README.md        put the grid and table into a README
+  theme-matrix restore                         put theme, bar and plugins back after an interrupted run
+
+run options
+  --themes 'Nord,Tokyo Night'   only these (default: all)      --mode light|dark|all
+  --positions top,left          bar positions (top bottom left right; default top,left)
+  --out DIR                     default ./theme-matrix-<plugin-id>
+  --setup CMD / --teardown CMD  run once before / after (e.g. create demo data for the widget)
+  --context PX                  bar shown around the widget (default 48)
+  --scale N                     grid zoom (default 2)
+  --min-contrast R              warn below this ratio (default 4.5; fail below 3.0)
+"""
+import argparse, datetime as dt, hashlib, json, os, re, shlex, shutil, signal, subprocess, sys, time
+from pathlib import Path
+
+VERSION = "0.1.0"
+HOME = Path.home()
+CFG = Path(os.environ.get("XDG_CONFIG_HOME", HOME / ".config"))
+OMARCHY = Path(os.environ.get("OMARCHY_PATH", "/usr/share/omarchy"))
+USER_THEMES = CFG / "omarchy" / "themes"
+SHELL_JSON = CFG / "omarchy" / "shell.json"
+USER_PLUGINS = CFG / "omarchy" / "plugins"
+STATE = Path(os.environ.get("XDG_STATE_HOME", HOME / ".local" / "state")) / "theme-matrix"
+BACKUP = STATE / "backup.json"
+FAIL_BELOW = 3.0
+FONT = "JetBrainsMono-NF-Regular"
+GRID_MARK = ("<!-- theme-matrix:start -->", "<!-- theme-matrix:end -->")
+
+def die(msg, code=2): print(f"theme-matrix: {msg}", file=sys.stderr); sys.exit(code)
+def sh(*a, check=False, quiet=True, timeout=None):
+    try: return subprocess.run(a, capture_output=quiet, text=True, check=check, timeout=timeout)
+    except FileNotFoundError: return subprocess.CompletedProcess(a, 127, "", f"{a[0]}: not found")
+def slug(name): return re.sub(r"[^a-z0-9]+", "-", name.lower()).strip("-")
+
+# ---------------------------------------------------------------- color math (WCAG 2.x)
+def hex2rgb(h):
+    h = h.lstrip("#"); return tuple(int(h[i:i+2], 16) for i in (0, 2, 4))
+def lum(rgb):
+    def c(v):
+        v /= 255; return v / 12.92 if v <= 0.03928 else ((v + 0.055) / 1.055) ** 2.4
+    r, g, b = (c(x) for x in rgb); return 0.2126 * r + 0.7152 * g + 0.0722 * b
+def contrast(a, b):
+    la, lb = lum(a), lum(b); hi, lo = max(la, lb), min(la, lb); return (hi + 0.05) / (lo + 0.05)
+def grade(r, warn):
+    return "fail" if r < FAIL_BELOW else ("warn" if r < warn else "ok")
+
+# ---------------------------------------------------------------- themes
+def theme_dirs(extra=()):
+    roots = list(extra) or [OMARCHY / "themes", USER_THEMES]
+    seen = {}
+    for root in roots:
+        root = Path(root)
+        if not root.is_dir(): continue
+        for d in sorted(root.iterdir()):
+            if (d / "colors.toml").exists(): seen[d.name] = d   # user themes override built-ins
+    return seen
+
+def toml_flat(text):
+    """Flat "section.key" -> string for the simple TOML Omarchy themes use."""
+    out, section = {}, ""
+    for raw in text.splitlines():
+        line = raw.strip()
+        if not line or line.startswith("#"): continue
+        m = re.match(r"^\[([A-Za-z0-9_.-]+)\]\s*(#.*)?$", line)
+        if m: section = m.group(1) + "."; continue
+        m = re.match(r"""^([A-Za-z0-9_-]+)\s*=\s*(?:"([^"]*)"|'([^']*)'|([^\s#]+))""", line)
+        if m: out[section + m.group(1)] = next(g for g in m.groups()[1:] if g is not None).strip()
+    return out
+
+def palette(tdir):
+    """The colors Omarchy's shell derives from a theme (mirrors shell/Commons/Color.qml)."""
+    c = toml_flat((tdir / "colors.toml").read_text(errors="replace"))
+    hexes = {k: v for k, v in c.items() if re.fullmatch(r"#[0-9A-Fa-f]{6}", v)}
+    p = {
+        "foreground": hexes.get("foreground") or hexes.get("color7") or "#cacccc",
+        "background": hexes.get("background") or hexes.get("color0") or "#101315",
+        "accent": hexes.get("accent") or hexes.get("color4") or "#cacccc",
+        "urgent": hexes.get("red") or hexes.get("color1") or "#a55555",
+    }
+    p["muted"] = hexes.get("muted") or hexes.get("color8") or p["foreground"]
+    shell = toml_flat((tdir / "shell.toml").read_text(errors="replace")) if (tdir / "shell.toml").exists() else {}
+    def role(key, fallback):
+        v = shell.get(key, "")
+        if re.fullmatch(r"#[0-9A-Fa-f]{6}", v): return v
+        return p.get(v, fallback) if v else fallback
+    p["bar.background"] = role("bar.background", p["background"])
+    p["bar.text"] = role("bar.text", p["foreground"])
+    p["bar.active"] = role("bar.active", p["urgent"])
+    for s in ("popups", "tooltip", "notifications", "menu"):
+        p[f"{s}.background"] = role(f"{s}.background", p["background"])
+        p[f"{s}.text"] = role(f"{s}.text", p["foreground"])
+    try: alpha = float(shell.get("bar.background-alpha", "1"))
+    except ValueError: alpha = 1.0
+    mode = c.get("mode", "").lower()
+    if mode not in ("light", "dark"): mode = "light" if lum(hex2rgb(p["background"])) > 0.4 else "dark"
+    return {"mode": mode, "colors": p, "barAlpha": alpha}
+
+def theme_name(tdir):
+    names = {slug(n): n for n in sh("bash", "-lc", "omarchy-theme-list 2>/dev/null").stdout.splitlines() if n.strip()}
+    return names.get(tdir.name, tdir.name.replace("-", " ").title())
+
+def cmd_themes(a):
+    rows = []
+    for s, d in theme_dirs().items():
+        p = palette(d); col = p["colors"]
+        rows.append({"theme": theme_name(d), "slug": s, "mode": p["mode"],
+                     "text": round(contrast(hex2rgb(col["bar.text"]), hex2rgb(col["bar.background"])), 2),
+                     "accent": round(contrast(hex2rgb(col["accent"]), hex2rgb(col["bar.background"])), 2),
+                     "muted": round(contrast(hex2rgb(col["muted"]), hex2rgb(col["bar.background"])), 2),
+                     "urgent": round(contrast(hex2rgb(col["bar.active"]), hex2rgb(col["bar.background"])), 2)})
+    if a.json: print(json.dumps(rows, indent=2)); return
+    print(f"{'theme':<20} {'mode':<6} {'text':>6} {'accent':>7} {'muted':>6} {'urgent':>7}   (contrast vs bar background)")
+    for r in rows: print(f"{r['theme']:<20} {r['mode']:<6} {r['text']:>6} {r['accent']:>7} {r['muted']:>6} {r['urgent']:>7}")
+
+# ---------------------------------------------------------------- lint (no screen)
+ROLE_RE = re.compile(r"\bColor\.((?:bar|popups|tooltip|notifications|menu)\.(?:text|background|active)|foreground|accent|urgent|muted|background)\b")
+HEX_RE = re.compile(r"""["'](#[0-9A-Fa-f]{6})["']""")
+
+def plugin_manifest(pdir):
+    m = Path(pdir) / "manifest.json"
+    if not m.exists(): die(f"{pdir} has no manifest.json (is it an Omarchy plugin folder?)")
+    return json.loads(m.read_text())
+
+def plugin_colors(pdir):
+    """(roles the code names, roles it inherits from Omarchy's widget defaults, hardcoded hex colors)."""
+    roles, inherited, hexes = set(), set(), set()
+    pdir = Path(pdir)
+    for f in pdir.rglob("*"):
+        if f.suffix not in (".qml", ".js") or any(p in f.relative_to(pdir).parts for p in (".git", "node_modules", "tests", "examples")): continue
+        t = f.read_text(errors="replace")
+        roles |= set(ROLE_RE.findall(t)); hexes |= {h.lower() for h in HEX_RE.findall(t)}
+        if re.search(r"\b(WidgetButton|BarWidget|BarIconButton)\b", t): inherited |= {"bar.text", "bar.active"}
+    roles -= {"background", "bar.background"}
+    return sorted(roles), sorted(inherited - roles), sorted(hexes)
+
+def surface_for(role):
+    s = role.split(".")[0]
+    return f"{s}.background" if s in ("popups", "tooltip", "notifications", "menu") else "bar.background"
+
+def lint(pdir, themes_dirs=(), warn=4.5, only=None):
+    roles, inherited, hexes = plugin_colors(pdir)
+    if not roles and not hexes and not inherited: inherited = ["bar.text", "bar.active"]
+    results = []
+    for s, d in theme_dirs(themes_dirs).items():
+        if only and s not in only: continue
+        p = palette(d); col = p["colors"]
+        for r in roles + list(inherited):
+            bg = col[surface_for(r)]
+            ratio = contrast(hex2rgb(col[r]), hex2rgb(bg))
+            results.append({"theme": s, "mode": p["mode"], "role": r, "source": "code" if r in roles else "omarchy default", "color": col[r], "on": bg, "ratio": round(ratio, 2), "grade": grade(ratio, warn), "barAlpha": p["barAlpha"]})
+        for h in hexes:
+            bg = col["bar.background"]; ratio = contrast(hex2rgb(h), hex2rgb(bg))
+            results.append({"theme": s, "mode": p["mode"], "role": f"hardcoded {h}", "source": "code", "color": h, "on": bg, "ratio": round(ratio, 2), "grade": grade(ratio, warn), "barAlpha": p["barAlpha"]})
+    return roles, inherited, hexes, results
+
+def cmd_lint(a):
+    roles, inherited, hexes, res = lint(a.plugin, a.themes_dir or (), a.min_contrast)
+    if not res: die("no themes found (pass --themes-dir DIR with folders containing colors.toml)")
+    if a.json: print(json.dumps(res, indent=2))
+    else:
+        print(f"roles your code uses: {', '.join(roles) or '-'}" + (f"   hardcoded colors: {', '.join(hexes)}" if hexes else ""))
+        if inherited: print(f"inherited from Omarchy's widget defaults (shown, never fail the check): {', '.join(inherited)}")
+        bad = [r for r in res if r["grade"] != "ok"]
+        for r in sorted(bad, key=lambda r: (r["source"] != "code", r["ratio"])):
+            tag = r['grade'].upper() if r["source"] == "code" else "info"
+            print(f"  {tag:<4} {r['theme']:<18} {r['role']:<22} {r['color']} on {r['on']}  {r['ratio']}:1" + ("  (theme's own colors)" if r["source"] != "code" else ""))
+        n = len({r['theme'] for r in res})
+        own = [r for r in res if r["source"] == "code"]
+        print(f"{n} themes, {len(own)} checks on your colors: {sum(r['grade']=='ok' for r in own)} ok, "
+              f"{sum(r['grade']=='warn' for r in own)} warn (<{a.min_contrast}:1), {sum(r['grade']=='fail' for r in own)} fail (<{FAIL_BELOW}:1)")
+        if hexes: print("  note: hardcoded colors don't follow the theme; prefer Color.* roles")
+    own = [r for r in res if r["source"] == "code"]
+    fails = any(r["grade"] == "fail" for r in own) or (a.strict and any(r["grade"] == "warn" for r in own))
+    if os.environ.get("GITHUB_STEP_SUMMARY"):
+        with open(os.environ["GITHUB_STEP_SUMMARY"], "a") as f:
+            f.write("### Theme Matrix contrast\n\n| theme | role | source | ratio | |\n|---|---|---|---|---|\n")
+            for r in sorted(res, key=lambda r: r["ratio"])[:40]: f.write(f"| {r['theme']} | {r['role']} | {r['source']} | {r['ratio']}:1 | {r['grade']} |\n")
+    sys.exit(1 if fails else 0)
+
+# ---------------------------------------------------------------- screen helpers
+def ipc_reload(): sh("bash", "-lc", "omarchy-shell -q shell reloadConfig", timeout=30)
+def ipc_rescan(): sh("bash", "-lc", "omarchy-shell -q shell rescanPlugins", timeout=30); time.sleep(2)
+
+def plugin_placed(pid):
+    lay = (read_shell().get("bar") or {}).get("layout") or {}
+    return any(isinstance(w, dict) and w.get("id") == pid for sec in lay.values() if isinstance(sec, list) for w in sec)
+
+def grab(x, y, w, h):
+    r = subprocess.run(["grim", "-t", "ppm", "-g", f"{x},{y} {w}x{h}", "-"], capture_output=True, timeout=60)
+    if r.returncode: die("grim failed: " + r.stderr.decode(errors="replace").strip())
+    return parse_ppm(r.stdout)
+
+def parse_ppm(data):
+    # P6 <w> <h> <max>\n<rgb...>
+    parts, i = [], 0
+    while len(parts) < 4:
+        while data[i:i+1].isspace(): i += 1
+        if data[i:i+1] == b"#":
+            while data[i:i+1] != b"\n": i += 1
+            continue
+        j = i
+        while not data[j:j+1].isspace(): j += 1
+        parts.append(data[i:j]); i = j
+    i += 1
+    assert parts[0] == b"P6", "expected binary PPM"
+    w, h = int(parts[1]), int(parts[2])
+    return {"w": w, "h": h, "px": data[i:i + w * h * 3]}
+
+def save_png(img, path, crop=None):
+    path = Path(path); path.parent.mkdir(parents=True, exist_ok=True)
+    hdr = f"P6\n{img['w']} {img['h']}\n255\n".encode()
+    args = ["magick", "ppm:-"] + (["-crop", "%dx%d+%d+%d" % crop, "+repage"] if crop else []) + [str(path)]
+    r = subprocess.run(args, input=hdr + img["px"], capture_output=True)
+    if r.returncode: die("magick failed: " + r.stderr.decode(errors="replace").strip())
+
+def bar_geometry():
+    r = sh("hyprctl", "layers", "-j")
+    try:
+        for mon in json.loads(r.stdout).values():
+            for lst in mon["levels"].values():
+                for l in lst:
+                    if l["namespace"] == "omarchy-bar": return l["x"], l["y"], l["w"], l["h"]
+    except Exception: pass
+    return None
+
+def blank(img):
+    px = bytes(img["px"]); return (not px) or px == px[:3] * (len(px) // 3)
+
+def wait_stable(geom_fn, timeout=90, min_wait=1.5, need=3, step=1.2):
+    """Wait until the bar has drawn and stopped changing (theme fades, shell reloads):
+    `need` identical, non-blank grabs in a row. Returns (geom, image)."""
+    time.sleep(min_wait); last, same, t0, g, img = None, 0, time.time(), None, None
+    while time.time() - t0 < timeout:
+        g = geom_fn()
+        if g:
+            img = grab(*g); key = (g, hashlib.sha1(img["px"]).hexdigest())
+            if blank(img): same, last = 0, None
+            elif key == last:
+                same += 1
+                if same >= need - 1: return g, img
+            else: same, last = 0, key
+        time.sleep(step)
+    if not g: die("couldn't find the Omarchy bar (is the shell running?)")
+    print("  ! bar never settled; using the last frame", file=sys.stderr)
+    return g, img
+
+def changed_axis(a, b, vertical):
+    w, h = a["w"], a["h"]; n = h if vertical else w
+    changed = [False] * n
+    pa, pb = a["px"], b["px"]
+    if vertical:
+        row = w * 3
+        for y in range(h):
+            if pa[y*row:(y+1)*row] != pb[y*row:(y+1)*row]: changed[y] = True
+    else:
+        row = w * 3
+        for y in range(h):
+            ra, rb = pa[y*row:(y+1)*row], pb[y*row:(y+1)*row]
+            if ra == rb: continue
+            for x in range(w):
+                if not changed[x] and ra[x*3:x*3+3] != rb[x*3:x*3+3]: changed[x] = True
+    return changed
+
+def tail_matches(a, b, end, vertical, noise=None):
+    """True when everything after the widget (the rest of the right/bottom section) looks as it did before."""
+    ch = changed_axis(a, b, vertical)
+    fl = changed_axis(a, noise, vertical) if noise is not None else [False] * len(ch)
+    return not any(c and not f for c, f in zip(ch[end + 1:], fl[end + 1:]))
+
+def diff_span(a, b, vertical, noise=None, min_px=8):
+    """Main-axis span where a and b differ (ignoring `noise`, a shot that flickered);
+    picks the widest run in the last 45% of the bar, where the right/bottom section starts."""
+    if a["w"] != b["w"] or a["h"] != b["h"]: return None
+    changed = changed_axis(a, b, vertical)
+    if noise is not None and noise["w"] == a["w"] and noise["h"] == a["h"]:
+        flicker = changed_axis(a, noise, vertical)
+        changed = [c and not f for c, f in zip(changed, flicker)]
+    runs, start, gap = [], None, 0
+    for i, c in enumerate(changed + [False] * 17):
+        if c:
+            if start is None: start = i
+            gap = 0; end = i
+        elif start is not None:
+            gap += 1
+            if gap > 16: runs.append((start, end)); start = None   # glyphs and icons inside one widget sit closer than this
+    n = len(changed)
+    # the widget sits at the start of the right/bottom section: past the centered clock
+    runs = [r for r in runs if r[1] - r[0] + 1 >= min_px and r[0] > n * 0.55]
+    return max(runs, key=lambda r: r[1] - r[0]) if runs else None
+
+def measure(img, span, vertical):
+    """Contrast of the widget's main text against its background, from pixels."""
+    w = img["w"]; px = img["px"]; counts = {}
+    s0, s1 = span
+    rng_y = range(s0, s1 + 1) if vertical else range(img["h"])
+    rng_x = range(w) if vertical else range(s0, s1 + 1)
+    for y in rng_y:
+        base = y * w * 3
+        for x in rng_x:
+            k = bytes(px[base + x*3: base + x*3 + 3]); counts[k] = counts.get(k, 0) + 1
+    if not counts: return None
+    bg, bgn = max(counts.items(), key=lambda kv: kv[1])
+    bgc = tuple(bg); rest = sorted(((n, tuple(k)) for k, n in counts.items() if k != bg), reverse=True)
+    total = sum(n for n, _ in rest)
+    if total < 6: return {"ratio": 1.0, "bg": "#%02x%02x%02x" % bgc, "fg": None, "visible": False}
+    acc, best, fg = 0, 0, None
+    for n, c in rest:
+        r = contrast(c, bgc)
+        if r > best: best, fg = r, c
+        acc += n
+        if acc >= total * 0.5: break
+    return {"ratio": round(best, 2), "bg": "#%02x%02x%02x" % bgc, "fg": "#%02x%02x%02x" % fg, "visible": True}
+
+# ---------------------------------------------------------------- run
+def current_theme(): return sh("bash", "-lc", "omarchy-theme-current").stdout.strip()
+
+def set_theme(name):
+    r = sh("bash", "-lc", f"omarchy-theme-set {shlex.quote(name)}", timeout=300)
+    if r.returncode: print(f"  ! omarchy-theme-set {name!r} exited {r.returncode}", file=sys.stderr)
+
+def set_position(pos):
+    sh("bash", "-lc", f"omarchy bar position {pos}", timeout=60)
+
+def read_shell():
+    try: return json.loads(SHELL_JSON.read_text())
+    except Exception: return {}
+
+def save_backup(extra):
+    STATE.mkdir(parents=True, exist_ok=True)
+    data = {"time": int(time.time()), "theme": current_theme(), "shellJson": SHELL_JSON.read_text() if SHELL_JSON.exists() else None, **extra}
+    BACKUP.write_text(json.dumps(data, indent=2))
+    return data
+
+def do_restore(quiet=False):
+    if not BACKUP.exists():
+        if not quiet: print("nothing to restore")
+        return
+    for sig in (signal.SIGINT, signal.SIGTERM, signal.SIGHUP): signal.signal(sig, signal.SIG_IGN)   # finish restoring
+    b = json.loads(BACKUP.read_text())
+    if b.get("tempPlugin"):
+        p = Path(b["tempPlugin"])
+        if p.is_symlink() or p.exists():
+            if p.is_symlink(): p.unlink()
+            else: shutil.rmtree(p)
+            ipc_rescan()
+    if b.get("shellJson") is not None: SHELL_JSON.write_text(b["shellJson"]); ipc_reload()
+    if b.get("theme") and current_theme() != b["theme"]: set_theme(b["theme"])
+    BACKUP.unlink()
+    if not quiet: print(f"restored theme {b.get('theme')!r}, shell.json and plugins from {dt.datetime.fromtimestamp(b['time']):%H:%M}")
+
+def cmd_restore(a): do_restore()
+
+def run_cmd(cmd, what):
+    if not cmd: return
+    r = subprocess.run(["bash", "-lc", cmd], capture_output=True, text=True, timeout=300)
+    print(f"  {what}: exit {r.returncode}" + (f"  {r.stderr.strip()[-200:]}" if r.returncode else ""))
+
+def cmd_run(a):
+    pdir = Path(a.plugin).resolve(); man = plugin_manifest(pdir); pid = man["id"]
+    if "bar-widget" not in man.get("kinds", []): die(f"{pid} isn't a bar-widget; v{VERSION} screenshots bar widgets (use `lint` for other kinds)")
+    for tool in ("grim", "magick", "hyprctl", "omarchy-theme-set"):
+        if not shutil.which(tool): die(f"needs {tool} (run this inside an Omarchy session)")
+    if BACKUP.exists(): die("an earlier run didn't finish; run `theme-matrix restore` first")
+    positions = [p.strip() for p in a.positions.split(",") if p.strip()]
+    for p in positions:
+        if p not in ("top", "bottom", "left", "right"): die(f"bad position {p!r}")
+    themes = theme_dirs()
+    if a.themes:
+        want = {slug(t) for t in a.themes.split(",")}
+        missing = want - set(themes)
+        if missing: die(f"unknown theme(s): {', '.join(sorted(missing))}  (see `theme-matrix themes`)")
+        themes = {s: d for s, d in themes.items() if s in want}
+    if a.mode != "all": themes = {s: d for s, d in themes.items() if palette(d)["mode"] == a.mode}
+    if not themes: die("no themes selected")
+    out = Path(a.out or f"theme-matrix-{pid}").resolve(); (out / "shots").mkdir(parents=True, exist_ok=True)
+
+    installed = USER_PLUGINS / pid
+    temp = None
+    if not installed.exists():
+        temp = installed; shutil.copytree(pdir, installed, ignore=shutil.ignore_patterns(".git", "samples", "theme-matrix-*"))
+        ipc_rescan()
+    elif installed.resolve() != pdir:
+        print(f"  note: using the installed copy at {installed}")
+    backup = save_backup({"tempPlugin": str(temp) if temp else None, "plugin": pid})
+    original_pos = (read_shell().get("bar") or {}).get("position", "top")
+    shots, spans = [], {}
+    t_start = time.time()
+    try:
+        sh("hyprctl", "dispatch", "movecursor", "9999", "9999")   # no hover highlight in shots
+        run_cmd(a.setup, "setup")
+        # 1. find the widget: bar without it vs with it, at the start of the right section
+        sh("bash", "-lc", f"omarchy plugin disable {shlex.quote(pid)}")
+        ipc_reload()
+        before = {}
+        for pos in positions:
+            set_position(pos); g, img = wait_stable(bar_geometry); time.sleep(2); before[pos] = (g, img, grab(*g))
+        r = sh("bash", "-lc", f"omarchy plugin enable {shlex.quote(pid)} --section right --index 0")
+        if r.returncode or not plugin_placed(pid):
+            die("couldn't enable the plugin: " + ((r.stderr or r.stdout).strip() or "it isn't in the bar layout"))
+        for pos in reversed(positions):
+            set_position(pos); vertical = pos in ("left", "right"); span, prev = None, "x"
+            for _ in range(10):  # after a reload the shell may draw the widget before the rest of the bar
+                g, img = wait_stable(bar_geometry, min_wait=3, need=3)
+                span = diff_span(before[pos][1], img, vertical, noise=before[pos][2])
+                if span and span == prev and tail_matches(before[pos][1], img, span[1], vertical, before[pos][2]): break
+                prev = span; time.sleep(3)
+            if a.debug:
+                for tag, im in (("before", before[pos][1]), ("before2", before[pos][2]), ("after", img)): save_png(im, out / "debug" / f"{pos}-{tag}.png")
+                print(f"  debug {pos}: changed runs {span}")
+            if not span: die(f"the widget drew nothing on the {pos} bar (does it need --setup data, or showWhenEmpty?)")
+            spans[pos] = (g, span); print(f"  widget found on {pos} bar: {span[1]-span[0]+1}px")
+        cur_pos = positions[0]
+        # 2. every theme x position, flipping position order each theme to save a switch
+        order = list(themes.items())
+        for i, (s, d) in enumerate(order):
+            name = theme_name(d); pal = palette(d)
+            t0 = time.time(); set_theme(name)
+            plist = positions if cur_pos == positions[0] else list(reversed(positions))
+            for pos in plist:
+                if pos != cur_pos: set_position(pos); cur_pos = pos
+                g, img = wait_stable(bar_geometry, min_wait=1.5)
+                vertical = pos in ("left", "right"); s0, s1 = spans[pos][1]
+                m = measure(img, (s0, s1), vertical) or {"ratio": 0, "visible": False}
+                c0 = max(0, s0 - a.context); c1 = min((img["h"] if vertical else img["w"]) - 1, s1 + a.context)
+                crop = (img["w"], c1 - c0 + 1, 0, c0) if vertical else (c1 - c0 + 1, img["h"], c0, 0)
+                fn = f"shots/{s}-{pos}.png"; save_png(img, out / fn, crop)
+                g_ = "fail" if not m.get("visible") else grade(m["ratio"], a.min_contrast)
+                shots.append({"theme": name, "slug": s, "mode": pal["mode"], "position": pos, "file": fn,
+                              "ratio": m.get("ratio"), "fg": m.get("fg"), "bg": m.get("bg"), "visible": m.get("visible"), "grade": g_})
+                print(f"  [{i+1}/{len(order)}] {name:<18} {pos:<6} {m.get('ratio')}:1 {g_}")
+            print(f"        {time.time()-t0:.0f}s")
+        run_cmd(a.teardown, "teardown")
+    finally:
+        do_restore(quiet=True)
+        if (read_shell().get("bar") or {}).get("position", "top") != original_pos: set_position(original_pos)
+    _, _, _, lint_res = lint(pdir, only=set(themes), warn=a.min_contrast)
+    meta = {"plugin": pid, "name": man.get("name", pid), "version": man.get("version", ""), "tool": VERSION,
+            "date": dt.datetime.now().strftime("%Y-%m-%d %H:%M"), "omarchy": omarchy_version(),
+            "minContrast": a.min_contrast, "positions": positions, "seconds": round(time.time() - t_start)}
+    (out / "matrix.json").write_text(json.dumps({"meta": meta, "shots": shots, "lint": lint_res}, indent=2))
+    build_outputs(out, a.scale)
+    nfail = sum(s["grade"] == "fail" for s in shots); nwarn = sum(s["grade"] == "warn" for s in shots)
+    print(f"done in {meta['seconds']}s: {len(shots)} shots, {nwarn} warn, {nfail} fail -> {out}/report.md")
+    sys.exit(1 if nfail else 0)
+
+def omarchy_version():
+    r = sh("bash", "-lc", "omarchy-version 2>/dev/null || cat $OMARCHY_PATH/version 2>/dev/null")
+    return r.stdout.strip().splitlines()[0] if r.stdout.strip() else "?"
+
+# ---------------------------------------------------------------- grid + report
+def build_outputs(out, scale=2):
+    data = json.loads((out / "matrix.json").read_text()); meta, shots = data["meta"], data["shots"]
+    for pos in meta["positions"]:
+        rows = sorted([s for s in shots if s["position"] == pos], key=lambda s: (s["mode"] != "dark", s["theme"].lower()))
+        if not rows: continue
+        vertical = pos in ("left", "right")
+        tmp = out / ".scaled"; tmp.mkdir(exist_ok=True)
+        args = ["magick", "montage", "-font", FONT, "-pointsize", "11", "-background", "#16161e", "-fill", "#d0d0d0",
+                "-geometry", "+10+8", "-tile", f"{11 if vertical else 3}x"]
+        for s in rows:
+            mark = {"ok": "", "warn": "  ! low", "fail": "  X FAIL"}[s["grade"]]
+            label = f"{s['theme']}\n{s['mode']} {s['ratio']}:1{mark}" if vertical else f"{s['theme']} ({s['mode']})  {s['ratio']}:1{mark}"
+            dst = tmp / Path(s["file"]).name
+            subprocess.run(["magick", str(out / s["file"]), "-filter", "point", "-resize", f"{scale*100}%",
+                            "-bordercolor", "#3b3b4f", "-border", "1", str(dst)], check=True)
+            args += ["-label", label, str(dst)]
+        r = subprocess.run(args + [str(out / f"grid-{pos}.png")], capture_output=True, text=True)
+        if r.returncode: print("  ! montage failed: " + r.stderr.strip()[-300:], file=sys.stderr)
+        shutil.rmtree(tmp, ignore_errors=True)
+    # report
+    L = [f"# {meta['name']} {meta['version']} under every theme", "",
+         f"Theme Matrix {meta['tool']} · Omarchy {meta['omarchy']} · {meta['date']} · {len({s['slug'] for s in shots})} themes × {', '.join(meta['positions'])} bar",
+         f"Contrast is the widget's main text against the bar, measured from the screenshot (WCAG: warn below {meta['minContrast']}:1, fail below {FAIL_BELOW}:1).", ""]
+    for pos in meta["positions"]:
+        if (out / f"grid-{pos}.png").exists(): L += [f"## {pos.title()} bar", "", f"![{pos} bar](grid-{pos}.png)", ""]
+    L += ["## Results", "", "| Theme | Mode | " + " | ".join(p.title() for p in meta["positions"]) + " |", "|---|---|" + "---|" * len(meta["positions"])]
+    by = {}
+    for s in shots: by.setdefault((s["theme"], s["mode"]), {})[s["position"]] = s
+    for (t, m), d in sorted(by.items(), key=lambda kv: (kv[0][1] != "dark", kv[0][0].lower())):
+        cells = []
+        for p in meta["positions"]:
+            s = d.get(p)
+            cells.append("-" if not s else ("invisible" if not s.get("visible") else f"{s['ratio']}:1" + {"ok": "", "warn": " ⚠", "fail": " ❌"}[s["grade"]]))
+        L.append(f"| {t} | {m} | " + " | ".join(cells) + " |")
+    bad = [r for r in data.get("lint", []) if r["grade"] != "ok"]
+    if bad:
+        L += ["", "## Palette roles below target", "", "Colors the plugin uses, checked against each theme's palette. This catches states the screenshot didn't show, like urgent. Rows marked *Omarchy default* come from the theme itself and affect every widget.", "",
+              "| Theme | Role | Source | Color | Ratio |", "|---|---|---|---|---|"]
+        for r in sorted(bad, key=lambda r: (r.get("source") != "code", r["ratio"])): L.append(f"| {r['theme']} | {r['role']} | {r.get('source','code')} | `{r['color']}` on `{r['on']}` | {r['ratio']}:1 {'❌' if r['grade']=='fail' else '⚠'} |")
+    (out / "report.md").write_text("\n".join(L) + "\n")
+
+def cmd_grid(a):
+    out = Path(a.out_dir)
+    if not (out / "matrix.json").exists(): die(f"{out} has no matrix.json (run `theme-matrix run` first)")
+    build_outputs(out, a.scale); print(f"rebuilt grids and {out}/report.md")
+
+def cmd_readme(a):
+    out = Path(a.out_dir).resolve(); readme = Path(a.readme).resolve()
+    data = json.loads((out / "matrix.json").read_text()); meta = data["meta"]
+    rel = os.path.relpath(out, readme.parent)
+    shots = data["shots"]; worst = min((s["ratio"] or 0) for s in shots) if shots else 0
+    fails = sum(s["grade"] == "fail" for s in shots)
+    block = [GRID_MARK[0], f"### Looks right in every theme", ""]
+    for p in meta["positions"]:
+        if (out / f"grid-{p}.png").exists(): block.append(f"![{meta['name']} on the {p} bar under every Omarchy theme]({rel}/grid-{p}.png)")
+    block += ["", f"Tested with Theme Matrix on Omarchy {meta['omarchy']}: {len({s['slug'] for s in shots})} themes, "
+              f"{', '.join(meta['positions'])} bar, lowest contrast {worst}:1" + (f", {fails} below {FAIL_BELOW}:1." if fails else "."), GRID_MARK[1]]
+    text = readme.read_text() if readme.exists() else ""
+    if GRID_MARK[0] in text:
+        text = re.sub(re.escape(GRID_MARK[0]) + r".*?" + re.escape(GRID_MARK[1]), "\n".join(block), text, flags=re.S)
+    else: text = text.rstrip() + "\n\n" + "\n".join(block) + "\n"
+    readme.write_text(text); print(f"updated {readme}")
+
+def main():
+    ap = argparse.ArgumentParser(prog="theme-matrix", description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
+    ap.add_argument("--version", action="version", version=VERSION)
+    sp = ap.add_subparsers(dest="cmd", required=True)
+    p = sp.add_parser("themes"); p.add_argument("--json", action="store_true"); p.set_defaults(f=cmd_themes)
+    p = sp.add_parser("lint"); p.add_argument("plugin"); p.add_argument("--themes-dir", action="append")
+    p.add_argument("--min-contrast", type=float, default=4.5); p.add_argument("--strict", action="store_true", help="exit 1 on warnings too")
+    p.add_argument("--json", action="store_true"); p.set_defaults(f=cmd_lint)
+    p = sp.add_parser("run"); p.add_argument("plugin"); p.add_argument("--themes"); p.add_argument("--mode", choices=["light", "dark", "all"], default="all")
+    p.add_argument("--positions", default="top,left"); p.add_argument("--out"); p.add_argument("--setup"); p.add_argument("--teardown")
+    p.add_argument("--context", type=int, default=48); p.add_argument("--scale", type=int, default=2); p.add_argument("--min-contrast", type=float, default=4.5)
+    p.add_argument("--debug", action="store_true", help="keep the frames used to find the widget in OUT/debug")
+    p.set_defaults(f=cmd_run)
+    p = sp.add_parser("grid"); p.add_argument("out_dir"); p.add_argument("--scale", type=int, default=2); p.set_defaults(f=cmd_grid)
+    p = sp.add_parser("readme"); p.add_argument("out_dir"); p.add_argument("readme"); p.set_defaults(f=cmd_readme)
+    p = sp.add_parser("restore"); p.set_defaults(f=cmd_restore)
+    a = ap.parse_args()
+    sys.stdout.reconfigure(line_buffering=True)
+    def stop(signum, frame): raise KeyboardInterrupt   # so `run` still restores your theme and bar
+    signal.signal(signal.SIGTERM, stop); signal.signal(signal.SIGHUP, stop)
+    a.f(a)
+
+if __name__ == "__main__":
+    main()

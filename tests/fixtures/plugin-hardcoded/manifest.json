@@ -1,0 +1,1 @@
+{"schemaVersion": 1, "id": "test.hard", "name": "Hard", "version": "1.0.0", "kinds": ["bar-widget"], "entryPoints": {"barWidget": "Widget.qml"}}

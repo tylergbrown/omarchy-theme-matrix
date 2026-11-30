@@ -1,0 +1,6 @@
+mode = "dark"
+accent = "#82aaff"
+muted = "#3b4252"   # deliberately too dim
+background = "#011627"
+foreground = "#d6deeb"
+red = "#ef5350"

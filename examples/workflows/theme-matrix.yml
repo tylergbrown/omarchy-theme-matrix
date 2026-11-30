@@ -1,0 +1,12 @@
+# Copy to .github/workflows/theme-matrix.yml in your plugin's repo.
+name: Theme Matrix
+on: [push, pull_request]
+jobs:
+  contrast:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: tylergbrown/omarchy-theme-matrix@v0.1.0
+        with:
+          plugin-path: .
+          min-contrast: "4.5"

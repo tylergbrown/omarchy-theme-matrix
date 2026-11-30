@@ -1,0 +1,18 @@
+{
+  "schemaVersion": 1,
+  "id": "example.tm-swatch",
+  "name": "Theme Matrix Swatch",
+  "version": "0.1.0",
+  "author": "Tyler Brown",
+  "license": "MIT",
+  "description": "Demo bar widget for Theme Matrix: one sample of each Omarchy text color role, so you can see which roles stay readable in every theme.",
+  "kinds": ["bar-widget"],
+  "entryPoints": { "barWidget": "Widget.qml" },
+  "barWidget": {
+    "displayName": "TM Swatch",
+    "description": "Text, accent, muted and urgent samples side by side.",
+    "category": "Developer",
+    "allowMultiple": false,
+    "defaultSection": "right"
+  }
+}
