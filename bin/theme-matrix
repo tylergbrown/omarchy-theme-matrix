@@ -310,7 +310,7 @@ def measure(img, span, vertical):
     bg, bgn = max(counts.items(), key=lambda kv: kv[1])
     bgc = tuple(bg); rest = sorted(((n, tuple(k)) for k, n in counts.items() if k != bg), reverse=True)
     total = sum(n for n, _ in rest)
-    if total < 6: return {"ratio": 1.0, "bg": "#%02x%02x%02x" % bgc, "fg": None, "visible": False}
+    if total < 12: return {"ratio": 1.0, "bg": "#%02x%02x%02x" % bgc, "fg": None, "visible": False}
     acc, best, fg = 0, 0, None
     for n, c in rest:
         r = contrast(c, bgc)
@@ -429,6 +429,10 @@ def cmd_run(a):
                 g, img = wait_stable(bar_geometry, min_wait=1.5)
                 vertical = pos in ("left", "right"); s0, s1 = spans[pos][1]
                 m = measure(img, (s0, s1), vertical) or {"ratio": 0, "visible": False}
+                for _ in range(8):   # a theme switch reloads the bar; the widget can draw a few seconds after the rest
+                    if m.get("visible"): break
+                    time.sleep(3); g, img = wait_stable(bar_geometry, min_wait=0.5)
+                    m = measure(img, (s0, s1), vertical) or {"ratio": 0, "visible": False}
                 c0 = max(0, s0 - a.context); c1 = min((img["h"] if vertical else img["w"]) - 1, s1 + a.context)
                 crop = (img["w"], c1 - c0 + 1, 0, c0) if vertical else (c1 - c0 + 1, img["h"], c0, 0)
                 fn = f"shots/{s}-{pos}.png"; save_png(img, out / fn, crop)
