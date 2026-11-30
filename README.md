@@ -15,6 +15,11 @@ The demo above is `examples/swatch-widget`. It draws one sample of each color ro
 **Txt**, **Acc**(ent), **Mut**(ed) and **Urg**(ent). The grid shows straight away that
 *muted* text nearly disappears in most themes.
 
+It works on real plugins too. Here is Later's countdown under every light theme, run
+with `--setup` so the widget has a job to show:
+
+![Later's bar countdown under the five light themes](samples/04-later-light-themes.png)
+
 ## Why
 
 There are 22 built-in themes and many more community ones. Most authors test in

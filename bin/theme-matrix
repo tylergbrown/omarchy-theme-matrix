@@ -544,6 +544,7 @@ def main():
     sys.stdout.reconfigure(line_buffering=True)
     def stop(signum, frame): raise KeyboardInterrupt   # so `run` still restores your theme and bar
     signal.signal(signal.SIGTERM, stop); signal.signal(signal.SIGHUP, stop)
+    signal.signal(signal.SIGPIPE, signal.SIG_DFL)   # quiet exit when piped into head
     a.f(a)
 
 if __name__ == "__main__":
